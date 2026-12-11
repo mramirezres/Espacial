@@ -1,0 +1,710 @@
+---
+title: "Regresión espacial para datos en áreas: hurtos a establecimientos comerciales con arma de fuego, zona occidental de Medellín"
+subtitle: "Estadística Espacial"
+author: "Luis Angel Paredes y Manuela Ramírez"
+date: today
+lang: es
+toc: true
+toc-title: "Contenido"
+number-sections: true
+format:
+  html:
+    code-fold: show
+    code-tools: true
+    code-summary: "Mostrar/ocultar código"
+    embed-resources: true
+    theme: flatly
+    smooth-scroll: true
+execute:
+  echo: true
+  warning: false
+  message: false
+editor: visual
+---
+
+# Preparación del entorno
+
+```{r}
+#| label: librerias
+library(sf)         # Manejo de datos vectoriales (polígonos)
+library(spdep)      # Vecindad, pesos espaciales e índice de Moran
+library(spatialreg) # Modelos de regresión espacial (SAR, SEM, SARAR, CAR)
+library(dplyr)      # Manipulación de datos
+library(ggplot2)    # Visualización
+library(gridExtra)  # Múltiples gráficos en una sola figura
+library(knitr)      # Tablas
+library(stringr)
+library(readr)
+```
+
+```{r}
+#| label: parametros
+# Cambiar ruta_datos si el archivo está en otra carpeta
+ruta_datos     <- "C:/Users/manur/OneDrive/Documentos/R/2026-2/espacial/proyecto/proyecto2/"
+archivo_hurtos <- paste0(ruta_datos, "hurto_a_establecimiento_comercial.csv")
+url_barrios    <- "https://www.medellin.gov.co/servidormapas/rest/services/vivienda_ciudad_terri/VM_Base_Catastral/MapServer/1/query?where=1%3D1&outFields=*&f=geojson"
+
+# --- Parámetros del análisis (único lugar donde se definen) ---
+anios_arma  <- 2018:2020
+tipo_arma   <- "Arma de fuego"
+comunas_occ <- c(11, 12, 13)  # 11 Laureles-Estadio, 12 La América, 13 San Javier
+```
+
+# Pregunta de investigación
+
+**¿La dependencia espacial de los hurtos a establecimientos comerciales entre los barrios de Medellín (2018-2020) se explica por la estructura DE DENSIDAD DE FLUJO DE COMERCIO, o persiste como un efecto espacial propio? Y si persiste, ¿actúa a través de la variable (rezago, con efectos que se propagan a los vecinos) o de factores no observados (error)?**
+
+
+```{r}
+establecimiento <- st_read("establecimientos_de_indus.geojson")
+```
+
+```{r}
+establecimiento <- establecimiento |>
+  mutate(
+    codigo_barrio = str_pad(as.character(codigo_barrio), width = 4, pad = "0"),
+    codigo_nuevo = str_sub(codigo_barrio, -2)   
+  )
+```
+
+```{r}
+establecimiento <- establecimiento |> filter(grupo_actividad == c("03","04"))
+```
+
+# Datos
+
+## Carga
+
+```{r}
+#| label: carga
+hurtos  <- read.csv(archivo_hurtos)
+barrios <- st_make_valid(st_read(url_barrios, quiet = TRUE))
+barrios <- barrios %>% rename_with(tolower)   # nombres de columnas en minúscula
+
+# Llave de unión: código de 4 dígitos con cero inicial (ej. "0512")
+barrios$cod_key <- sprintf("%04d", suppressWarnings(as.integer(barrios$codigo)))
+
+dim(hurtos)
+dim(barrios)
+```
+
+## Conteo de hurtos por barrio
+
+```{r}
+#| label: conteo-barrios
+# --- Conteo por barrio solo con ese tipo de arma ---
+hurtos$anio <- as.integer(substr(hurtos$fecha_hecho, 1, 4))
+
+resumen_arma <- hurtos %>%
+  filter(anio %in% anios_arma, arma_medio == tipo_arma) %>%
+  mutate(codigo_barrio = trimws(codigo_barrio)) %>%
+  filter(grepl("^#[0-9]+$", codigo_barrio)) %>%
+  mutate(cod_key = sprintf("%04d", as.integer(sub("^#", "", codigo_barrio)))) %>%
+  group_by(cod_key) %>%
+  summarise(total_arma = sum(cantidad, na.rm = TRUE), .groups = "drop")
+
+# Control: códigos con hurtos que no existen en el mapa de barrios
+setdiff(resumen_arma$cod_key, barrios$cod_key)
+```
+
+## Selección zona occidental
+
+```{r}
+#| label: cobertura
+# --- Barrios de la zona occidental con el conteo de hurtos ---
+Barrios_occ_arma <- barrios %>%
+  filter(as.integer(comuna) %in% comunas_occ) %>%
+  left_join(resumen_arma, by = "cod_key") %>%
+  mutate(total_arma = ifelse(is.na(total_arma), 0, total_arma))
+
+nrow(Barrios_occ_arma)
+table(Barrios_occ_arma$comuna)
+summary(Barrios_occ_arma$total_arma)
+sum(Barrios_occ_arma$total_arma > 0)   # barrios con al menos un caso
+```
+
+```{r}
+#| label: area-barrios
+Barrios_occ_arma <- Barrios_occ_arma %>%
+  st_transform(9377) %>%                              # Proyectar a metros (MAGNA-SIRGAS Colombia)
+  mutate(area_km2 = as.numeric(st_area(geometry)) / 1e6)
+```
+
+```{r}
+#| label: mapa-hurtos
+# --- Mapa ---
+ggplot(Barrios_occ_arma) +
+  geom_sf(aes(fill = total_arma), color = "grey40", linewidth = 0.2) +
+  scale_fill_distiller(palette = "Greens", direction = 1,
+                       name = paste0("Hurtos con\n", tolower(tipo_arma))) +
+  labs(title = paste0("Zona occidental (comunas 11, 12 y 13): hurtos con ",
+                      tolower(tipo_arma), ", ", min(anios_arma), "–", max(anios_arma))) +
+  theme_minimal(base_size = 12) +
+  theme(axis.text = element_blank(), axis.ticks = element_blank())
+```
+
+```{r}
+establecimiento_occ <- establecimiento |> filter(codigo_nuevo %in% Barrios_occ_arma$barrio)
+```
+
+```{r}
+est_barrio <- establecimiento_occ |>
+  filter(nombre_establecimiento != "NO POSEE ESTABLECIMIENTOS") |>
+  group_by(codigo_nuevo) |>
+  summarise(n_establecimientos = n(), .groups = "drop")
+```
+
+```{r}
+est_barrio_aux <- data.frame(
+  codigo_nuevo = est_barrio$codigo_nuevo,
+  n_establecimientos = est_barrio$n_establecimientos
+)
+```
+
+```{r}
+Barrios_occ_arma <- Barrios_occ_arma |>
+  left_join(est_barrio_aux, by = c("barrio" = "codigo_nuevo"))
+```
+
+```{r}
+Barrios_occ_arma <- Barrios_occ_arma |> mutate(
+  densidad = (n_establecimientos / area_km2)
+)
+```
+
+```{r}
+Barrios_occ_arma <- Barrios_occ_arma |> mutate(
+  tasa = (total_arma / n_establecimientos) * 1000 
+)
+```
+
+# Sin covariable
+
+## Vecindad y pesos espaciales
+
+```{r}
+#| label: nb
+nb_med <- poly2nb(Barrios_occ_arma, queen = TRUE)
+nb_med
+```
+
+```{r}
+#| label: islas
+cat("Islas (unidades sin vecinas):", sum(card(nb_med) == 0), "\n")
+```
+
+### Identificar las islas
+
+```{r}
+#| label: islas-ids
+# Códigos de los barrios sin vecinos (si no hay, sale vacío)
+Barrios_occ_arma$cod_key[card(nb_med) == 0]
+```
+
+### Matrices de pesos
+
+```{r}
+#| label: pesos
+lw_med_W <- nb2listw(nb_med, style = "W", zero.policy = TRUE)
+lw_med_B <- nb2listw(nb_med, style = "B", zero.policy = TRUE)
+```
+
+## Índice de Moran
+
+```{r}
+#| label: moran
+moran.test(Barrios_occ_arma$total_arma, lw_med_W, zero.policy = TRUE)
+```
+
+```{r}
+#| label: moran-plot-datos
+mp_med <- moran.plot(Barrios_occ_arma$total_arma, lw_med_W,
+                     labels = as.character(Barrios_occ_arma$cod_key), zero.policy = TRUE, plot = FALSE)
+
+reg_med <- lm(wx ~ x, data = mp_med)
+I_med <- moran.test(Barrios_occ_arma$total_arma, lw_med_W, zero.policy = TRUE)$estimate[1]
+
+cat("Pendiente de la recta de regresión (Wz sobre z):", round(coef(reg_med)[2], 4), "\n")
+```
+
+```{r}
+#| label: moran-calculado
+cat("Índice de Moran calculado arriba:                ", round(I_med, 4), "\n")
+```
+
+```{r}
+#| label: moran-igualdad
+cat("¿Son iguales (hasta error numérico)?", isTRUE(all.equal(coef(reg_med)[2], I_med, check.attributes = FALSE)), "\n")
+```
+
+```{r}
+#| label: moran-plot
+ggplot(mp_med, aes(x = x, y = wx)) +
+  geom_point(shape = 1, color = "#2a78d6", size = 2) +
+  geom_smooth(formula = y ~ x, method = "lm", se = FALSE, color = "#eb6834", linewidth = 0.9) +
+  geom_hline(yintercept = mean(mp_med$wx), linetype = 2, color = "grey50") +
+  geom_vline(xintercept = mean(mp_med$x), linetype = 2, color = "grey50") +
+  geom_point(data = mp_med[mp_med$is_inf, ], aes(x = x, y = wx), shape = 9,
+             color = "#1baf7a", size = 3, stroke = 1.2) +
+  theme_minimal(base_size = 11) +
+  labs(x = "Total de hurtos", y = "Rezago espacial (promedio de barrios vecinos)",
+       title = "Diagrama de dispersión de Moran — hurtos por barrio, zona occidental de Medellín",
+       subtitle = paste0("Pendiente = I de Moran = ", round(I_med, 4),
+                         "  |  ✦ = barrio de alta influencia (", sum(mp_med$is_inf), " de ", nrow(mp_med), ")")) +
+  theme(axis.title = element_text(face = "bold"))
+```
+
+## LISA
+
+```{r}
+#| label: lisa
+lisa <- localmoran(Barrios_occ_arma$total_arma, lw_med_W, zero.policy = TRUE)
+Barrios_occ_arma$lmI <- lisa[, "Ii"]
+Barrios_occ_arma$lmZ <- lisa[, "Z.Ii"]
+Barrios_occ_arma$lmp <- lisa[, "Pr(z != E(Ii))"]
+
+quadr <- attr(lisa, "quadr")$mean
+Barrios_occ_arma$lisa_cat <- ifelse(Barrios_occ_arma$lmp < 0.05, as.character(quadr), "No significativo")
+```
+
+```{r}
+#| label: lisa-mapas
+#| fig-width: 11
+#| fig-height: 10
+p_var <- ggplot(Barrios_occ_arma) +
+  geom_sf(aes(fill = total_arma), color = NA) +
+  scale_fill_distiller(palette = "Greens", direction = 1, name = "Hurtos") +
+  labs(title = "Total de hurtos") + theme_minimal(base_size = 11) +
+  theme(axis.text = element_blank(), axis.ticks = element_blank())
+
+p_lisa <- ggplot(Barrios_occ_arma) +
+  geom_sf(aes(fill = lisa_cat), color = NA) +
+  scale_fill_manual(values = c("High-High" = "#1baf7a", "Low-Low" = "#cfe8f3",
+                               "High-Low" = "#eb6834", "Low-High" = "#2a78d6",
+                               "No significativo" = "grey90"), name = "Cuadrante LISA\n(p < 0.05)") +
+  labs(title = "Clústeres LISA") + theme_minimal(base_size = 11) +
+  theme(axis.text = element_blank(), axis.ticks = element_blank())
+
+p_z <- ggplot(Barrios_occ_arma) +
+  geom_sf(aes(fill = lmZ), color = NA) +
+  scale_fill_distiller(palette = "Greens", direction = 1, name = "Z (Ii local)") +
+  labs(title = "Puntaje Z del I local") + theme_minimal(base_size = 11) +
+  theme(axis.text = element_blank(), axis.ticks = element_blank())
+
+p_p <- ggplot(Barrios_occ_arma) +
+  geom_sf(aes(fill = lmp < 0.05), color = NA) +
+  scale_fill_manual(values = c("TRUE" = "#1baf7a", "FALSE" = "grey90"), name = "p < 0.05") +
+  labs(title = "Significancia") + theme_minimal(base_size = 11) +
+  theme(axis.text = element_blank(), axis.ticks = element_blank())
+
+grid.arrange(p_var, p_lisa, p_z, p_p, ncol = 2)
+```
+
+```{r}
+#| label: lisa-tabla
+kable(as.data.frame(table(Cuadrante = Barrios_occ_arma$lisa_cat)),
+      col.names = c("Cuadrante LISA", "Barrios"),
+      caption = "Barrios por categoría LISA (p < 0.05)")
+```
+
+## Modelo OLS y tests de autocorrelación
+
+```{r}
+#| label: ols
+ols_med <- lm(total_arma ~ 1, data = Barrios_occ_arma)
+summary(ols_med)
+```
+
+```{r}
+#| label: lm-morantest
+lm.morantest(ols_med, lw_med_W, zero.policy = TRUE)
+```
+
+```{r}
+#| label: lm-tests
+lm.LMtests(ols_med, lw_med_W, test = c("LMerr", "LMlag", "RLMerr", "RLMlag", "SARMA"), zero.policy = TRUE)
+```
+
+## Modelos de regresión espacial
+
+```{r}
+#| label: ajuste
+sar_med   <- lagsarlm(total_arma ~ 1, data = Barrios_occ_arma, listw = lw_med_W, zero.policy = TRUE)
+sem_med   <- errorsarlm(total_arma ~ 1, data = Barrios_occ_arma, listw = lw_med_W, zero.policy = TRUE)
+sarar_med <- sacsarlm(total_arma ~ 1, data = Barrios_occ_arma, listw = lw_med_W, zero.policy = TRUE)
+car_med   <- spautolm(total_arma ~ 1, data = Barrios_occ_arma, listw = lw_med_B, family = "CAR", zero.policy = TRUE)
+
+tabla_med <- data.frame(
+  modelo = c("OLS", "SAR (rezago)", "SEM (error)", "SARAR (SAC)", "CAR"),
+  logLik = c(logLik(ols_med), logLik(sar_med), logLik(sem_med), logLik(sarar_med), logLik(car_med)),
+  k      = c(length(coef(ols_med)) + 1, length(coef(sar_med)) + 2, length(coef(sem_med)) + 2,
+             length(coef(sarar_med)) + 3, length(coef(car_med)) + 2),
+  AIC    = c(AIC(ols_med), AIC(sar_med), AIC(sem_med), AIC(sarar_med), AIC(car_med))
+)
+kable(tabla_med[order(tabla_med$AIC), ], digits = c(0, 2, 0, 2), row.names = FALSE,
+      caption = "Comparación de modelos — zona occidental de Medellín (barrios)")
+```
+
+```{r}
+#| label: moran-res-sar
+cat("SAR     -> Moran I en residuales: "); print(moran.test(residuals(sar_med), lw_med_W, zero.policy = TRUE, randomisation = TRUE))
+```
+
+```{r}
+#| label: moran-res-sem
+cat("SEM     -> Moran I en residuales: "); print(moran.test(residuals(sem_med), lw_med_W, zero.policy = TRUE, randomisation = TRUE))
+```
+
+```{r}
+#| label: moran-res-sarar
+cat("SARAR   -> Moran I en residuales: "); print(moran.test(residuals(sarar_med), lw_med_W, zero.policy = TRUE, randomisation = TRUE))
+```
+
+```{r}
+#| label: moran-res-car
+moran.test(
+  residuals(car_med),
+  lw_med_W,
+  zero.policy = TRUE,
+  randomisation = TRUE,
+  alternative = "less"
+)
+```
+
+## Diagnóstico del modelo elegido
+
+```{r}
+#| label: modelo-elegido
+# Elegir mirando la tabla de comparación: "SAR", "SEM", "SARAR" o "CAR"
+modelo_elegido <- "SAR"
+mod_med <- switch(modelo_elegido, SAR = sar_med, SEM = sem_med, SARAR = sarar_med, CAR = car_med)
+summary(mod_med)
+```
+
+```{r}
+#| label: residuales
+res_med <- residuals(mod_med)
+fit_med <- fitted(mod_med)
+```
+
+```{r}
+#| label: shapiro
+shapiro.test(res_med)
+```
+
+```{r}
+#| label: diag-graficos
+df_diag <- data.frame(ajustado = as.numeric(fit_med), residual = as.numeric(res_med))
+
+p_rvf <- ggplot(df_diag, aes(ajustado, residual)) +
+  geom_point(color = "#2a78d6", alpha = 0.6) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+  labs(title = "Residuales vs. ajustados", x = "Valor ajustado", y = "Residual") +
+  theme_minimal(base_size = 11)
+
+p_qq <- ggplot(df_diag, aes(sample = residual)) +
+  stat_qq(color = "#2a78d6", alpha = 0.6) +
+  stat_qq_line(color = "#eb6834") +
+  labs(title = "Gráfico Q-Q de los residuales") +
+  theme_minimal(base_size = 11)
+
+grid.arrange(p_rvf, p_qq, ncol = 2)
+```
+
+```{r}
+#| label: diag-mapas
+#| fig-width: 11
+#| fig-height: 6
+Barrios_occ_arma$resid_mod <- as.numeric(res_med)
+Barrios_occ_arma$fit_mod   <- as.numeric(fit_med)
+
+p_res <- ggplot(Barrios_occ_arma) +
+  geom_sf(aes(fill = resid_mod), color = NA) +
+  scale_fill_gradient2(low = "thistle1", mid = "pink2", high = "deeppink", midpoint = 0, name = "Residual") +
+  labs(title = paste("Mapa de residuales del modelo", modelo_elegido)) + theme_minimal(base_size = 11) +
+  theme(axis.text = element_blank(), axis.ticks = element_blank())
+
+p_fit <- ggplot(Barrios_occ_arma) +
+  geom_sf(aes(fill = fit_mod), color = NA) +
+  scale_fill_distiller(palette = "Greens", direction = 1, name = "Predicción") +
+  labs(title = paste("Hurtos estimados (", modelo_elegido, ")", sep = "")) + theme_minimal(base_size = 11) +
+  theme(axis.text = element_blank(), axis.ticks = element_blank())
+
+grid.arrange(p_res, p_fit, ncol = 2)
+```
+
+# Con covariable
+
+## Preparación de la covariable y variable respuesta en densidad
+
+```{r}
+#| label: cov-establecimientos
+establecimiento <- st_read("establecimientos_de_indus.geojson", quiet = TRUE) |>
+  mutate(
+    codigo_barrio = str_pad(trimws(as.character(codigo_barrio)), width = 4, pad = "0")
+  ) |>
+  filter(
+    grupo_actividad %in% c("03", "04"),
+    nombre_establecimiento != "NO POSEE ESTABLECIMIENTOS",
+    codigo_barrio %in% Barrios_occ_arma$cod_key
+  )
+
+est_barrio <- establecimiento |>
+  st_drop_geometry() |>
+  group_by(codigo_barrio) |>
+  summarise(n_establecimientos = n(), .groups = "drop")
+
+Barrios_occ_arma <- Barrios_occ_arma |>
+  select(-any_of(c("n_establecimientos", "densidad", "densidad_arma", "tasa"))) |>
+  left_join(est_barrio, by = c("cod_key" = "codigo_barrio")) |>
+  mutate(
+    n_establecimientos = ifelse(is.na(n_establecimientos), 0, n_establecimientos),
+    densidad           = n_establecimientos / area_km2,   # comercios / km²
+    densidad_arma      = total_arma / area_km2            # hurtos / km²
+  )
+
+summary(Barrios_occ_arma[, c("densidad_arma", "densidad")])
+```
+
+```{r}
+#| label: mapas-densidades
+#| fig-width: 11
+#| fig-height: 5
+p_dens_arma <- ggplot(Barrios_occ_arma) +
+  geom_sf(aes(fill = densidad_arma), color = "grey40", linewidth = 0.2) +
+  scale_fill_distiller(palette = "Greens", direction = 1, name = "Hurtos / km²") +
+  labs(title = "Densidad de hurtos con arma de fuego") +
+  theme_minimal(base_size = 11) +
+  theme(axis.text = element_blank(), axis.ticks = element_blank())
+
+p_dens_com <- ggplot(Barrios_occ_arma) +
+  geom_sf(aes(fill = densidad), color = "grey40", linewidth = 0.2) +
+  scale_fill_distiller(palette = "Blues", direction = 1, name = "Comercios / km²") +
+  labs(title = "Densidad de establecimientos comerciales") +
+  theme_minimal(base_size = 11) +
+  theme(axis.text = element_blank(), axis.ticks = element_blank())
+
+grid.arrange(p_dens_arma, p_dens_com, ncol = 2)
+```
+
+### Matrices de pesos
+
+```{r}
+#| label: pesos-cov
+lw_med_W <- nb2listw(nb_med, style = "W", zero.policy = TRUE)
+lw_med_B <- nb2listw(nb_med, style = "B", zero.policy = TRUE)
+```
+
+## Índice de Moran (densidad de hurtos)
+
+```{r}
+#| label: moran-cov
+moran.test(Barrios_occ_arma$densidad_arma, lw_med_W, zero.policy = TRUE)
+```
+
+```{r}
+#| label: moran-plot-datos-cov
+mp_cov <- moran.plot(Barrios_occ_arma$densidad_arma, lw_med_W,
+                     labels = as.character(Barrios_occ_arma$cod_key),
+                     zero.policy = TRUE, plot = FALSE)
+
+reg_cov <- lm(wx ~ x, data = mp_cov)
+I_cov   <- moran.test(Barrios_occ_arma$densidad_arma, lw_med_W, zero.policy = TRUE)$estimate[1]
+
+cat("Pendiente de la recta de regresión (Wz sobre z):", round(coef(reg_cov)[2], 4), "\n")
+cat("Índice de Moran calculado arriba:               ", round(I_cov, 4), "\n")
+cat("¿Son iguales (hasta error numérico)?            ",
+    isTRUE(all.equal(coef(reg_cov)[2], I_cov, check.attributes = FALSE)), "\n")
+```
+
+```{r}
+#| label: moran-plot-cov
+ggplot(mp_cov, aes(x = x, y = wx)) +
+  geom_point(shape = 1, color = "#2a78d6", size = 2) +
+  geom_smooth(formula = y ~ x, method = "lm", se = FALSE, color = "#eb6834", linewidth = 0.9) +
+  geom_hline(yintercept = mean(mp_cov$wx), linetype = 2, color = "grey50") +
+  geom_vline(xintercept = mean(mp_cov$x), linetype = 2, color = "grey50") +
+  geom_point(data = mp_cov[mp_cov$is_inf, ], aes(x = x, y = wx), shape = 9,
+             color = "#1baf7a", size = 3, stroke = 1.2) +
+  theme_minimal(base_size = 11) +
+  labs(x = "Densidad de hurtos (hurtos/km²)",
+       y = "Rezago espacial (promedio de barrios vecinos)",
+       title = "Diagrama de dispersión de Moran — densidad de hurtos por barrio",
+       subtitle = paste0("Pendiente = I de Moran = ", round(I_cov, 4),
+                         "  |  ✦ = barrio de alta influencia (", sum(mp_cov$is_inf), " de ", nrow(mp_cov), ")")) +
+  theme(axis.title = element_text(face = "bold"))
+```
+
+## LISA (densidad de hurtos)
+
+```{r}
+#| label: lisa-cov
+lisa_cov <- localmoran(Barrios_occ_arma$densidad_arma, lw_med_W, zero.policy = TRUE)
+Barrios_occ_arma$lmI_cov <- lisa_cov[, "Ii"]
+Barrios_occ_arma$lmZ_cov <- lisa_cov[, "Z.Ii"]
+Barrios_occ_arma$lmp_cov <- lisa_cov[, "Pr(z != E(Ii))"]
+
+quadr_cov <- attr(lisa_cov, "quadr")$mean
+Barrios_occ_arma$lisa_cat_cov <- ifelse(Barrios_occ_arma$lmp_cov < 0.05,
+                                        as.character(quadr_cov), "No significativo")
+```
+
+```{r}
+#| label: lisa-mapas-cov
+#| fig-width: 11
+#| fig-height: 10
+p_var_cov <- ggplot(Barrios_occ_arma) +
+  geom_sf(aes(fill = densidad_arma), color = NA) +
+  scale_fill_distiller(palette = "Greens", direction = 1, name = "Hurtos/km²") +
+  labs(title = "Densidad de hurtos") + theme_minimal(base_size = 11) +
+  theme(axis.text = element_blank(), axis.ticks = element_blank())
+
+p_lisa_cov <- ggplot(Barrios_occ_arma) +
+  geom_sf(aes(fill = lisa_cat_cov), color = NA) +
+  scale_fill_manual(values = c("High-High" = "#1baf7a", "Low-Low" = "#cfe8f3",
+                               "High-Low" = "#eb6834", "Low-High" = "#2a78d6",
+                               "No significativo" = "grey90"), name = "Cuadrante LISA\n(p < 0.05)") +
+  labs(title = "Clústeres LISA") + theme_minimal(base_size = 11) +
+  theme(axis.text = element_blank(), axis.ticks = element_blank())
+
+p_z_cov <- ggplot(Barrios_occ_arma) +
+  geom_sf(aes(fill = lmZ_cov), color = NA) +
+  scale_fill_distiller(palette = "Greens", direction = 1, name = "Z (Ii local)") +
+  labs(title = "Puntaje Z del I local") + theme_minimal(base_size = 11) +
+  theme(axis.text = element_blank(), axis.ticks = element_blank())
+
+p_p_cov <- ggplot(Barrios_occ_arma) +
+  geom_sf(aes(fill = lmp_cov < 0.05), color = NA) +
+  scale_fill_manual(values = c("TRUE" = "#1baf7a", "FALSE" = "grey90"), name = "p < 0.05") +
+  labs(title = "Significancia") + theme_minimal(base_size = 11) +
+  theme(axis.text = element_blank(), axis.ticks = element_blank())
+
+grid.arrange(p_var_cov, p_lisa_cov, p_z_cov, p_p_cov, ncol = 2)
+```
+
+```{r}
+#| label: lisa-tabla-cov
+kable(as.data.frame(table(Cuadrante = Barrios_occ_arma$lisa_cat_cov)),
+      col.names = c("Cuadrante LISA", "Barrios"),
+      caption = "Barrios por categoría LISA para densidad de hurtos (p < 0.05)")
+```
+
+## Modelo OLS y tests de autocorrelación
+
+```{r}
+#| label: ols-cov
+ols_cov <- lm(densidad_arma ~ densidad, data = Barrios_occ_arma)
+summary(ols_cov)
+```
+
+```{r}
+#| label: lm-morantest-cov
+lm.morantest(ols_cov, lw_med_W, zero.policy = TRUE)
+```
+
+```{r}
+#| label: lm-tests-cov
+lm.LMtests(ols_cov, lw_med_W,
+           test = c("LMerr", "LMlag", "RLMerr", "RLMlag", "SARMA"),
+           zero.policy = TRUE)
+```
+
+## Modelos de regresión espacial
+
+```{r}
+#| label: ajuste-cov
+sar_cov   <- lagsarlm(densidad_arma ~ densidad, data = Barrios_occ_arma, listw = lw_med_W, zero.policy = TRUE)
+sem_cov   <- errorsarlm(densidad_arma ~ densidad, data = Barrios_occ_arma, listw = lw_med_W, zero.policy = TRUE)
+sarar_cov <- sacsarlm(densidad_arma ~ densidad, data = Barrios_occ_arma, listw = lw_med_W, zero.policy = TRUE)
+car_cov   <- spautolm(densidad_arma ~ densidad, data = Barrios_occ_arma, listw = lw_med_B, family = "CAR", zero.policy = TRUE)
+
+tabla_cov <- data.frame(
+  modelo = c("OLS", "SAR (rezago)", "SEM (error)", "SARAR (SAC)", "CAR"),
+  logLik = c(logLik(ols_cov), logLik(sar_cov), logLik(sem_cov), logLik(sarar_cov), logLik(car_cov)),
+  k      = c(length(coef(ols_cov)) + 1, length(coef(sar_cov)) + 2, length(coef(sem_cov)) + 2,
+             length(coef(sarar_cov)) + 3, length(coef(car_cov)) + 2),
+  AIC    = c(AIC(ols_cov), AIC(sar_cov), AIC(sem_cov), AIC(sarar_cov), AIC(car_cov))
+)
+kable(tabla_cov[order(tabla_cov$AIC), ], digits = c(0, 2, 0, 2), row.names = FALSE,
+      caption = "Comparación de modelos con covariable — zona occidental de Medellín")
+```
+
+```{r}
+#| label: moran-res-cov
+cat("SAR   -> Moran I en residuales:\n")
+print(moran.test(residuals(sar_cov), lw_med_W, zero.policy = TRUE, randomisation = TRUE))
+
+cat("SEM   -> Moran I en residuales:\n")
+print(moran.test(residuals(sem_cov), lw_med_W, zero.policy = TRUE, randomisation = TRUE))
+
+cat("SARAR -> Moran I en residuales:\n")
+print(moran.test(residuals(sarar_cov), lw_med_W, zero.policy = TRUE, randomisation = TRUE))
+
+cat("CAR   -> Moran I en residuales:\n")
+print(moran.test(residuals(car_cov), lw_med_W, zero.policy = TRUE, randomisation = TRUE, alternative = "less"))
+```
+
+## Diagnóstico del modelo elegido
+
+```{r}
+#| label: modelo-elegido-cov
+# Revisa tabla_cov y elige el mejor según AIC y significancia espacial: "OLS", "SAR", "SEM", "SARAR" o "CAR"
+modelo_elegido_cov <- "CAR"
+mod_cov <- switch(modelo_elegido_cov,
+                  OLS   = ols_cov,
+                  SAR   = sar_cov,
+                  SEM   = sem_cov,
+                  SARAR = sarar_cov,
+                  CAR   = car_cov)
+summary(mod_cov)
+```
+
+```{r}
+#| label: residuales-cov
+res_cov <- residuals(mod_cov)
+fit_cov <- fitted(mod_cov)
+shapiro.test(res_cov)
+```
+
+```{r}
+#| label: diag-graficos-cov
+df_diag_cov <- data.frame(ajustado = as.numeric(fit_cov), residual = as.numeric(res_cov))
+
+p_rvf_cov <- ggplot(df_diag_cov, aes(ajustado, residual)) +
+  geom_point(color = "#2a78d6", alpha = 0.6) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+  labs(title = "Residuales vs. ajustados", x = "Valor ajustado (hurtos/km²)", y = "Residual") +
+  theme_minimal(base_size = 11)
+
+p_qq_cov <- ggplot(df_diag_cov, aes(sample = residual)) +
+  stat_qq(color = "#2a78d6", alpha = 0.6) +
+  stat_qq_line(color = "#eb6834") +
+  labs(title = "Gráfico Q-Q de los residuales") +
+  theme_minimal(base_size = 11)
+
+grid.arrange(p_rvf_cov, p_qq_cov, ncol = 2)
+```
+
+```{r}
+#| label: diag-mapas-cov
+#| fig-width: 11
+#| fig-height: 6
+Barrios_occ_arma$resid_cov <- as.numeric(res_cov)
+Barrios_occ_arma$fit_cov   <- as.numeric(fit_cov)
+
+p_res_cov <- ggplot(Barrios_occ_arma) +
+  geom_sf(aes(fill = resid_cov), color = NA) +
+  scale_fill_distiller(palette = "Blues", name = "Residual") +
+  labs(title = paste("Mapa de residuales del modelo", modelo_elegido_cov)) +
+  theme_minimal(base_size = 11) +
+  theme(axis.text = element_blank(), axis.ticks = element_blank())
+
+p_fit_cov <- ggplot(Barrios_occ_arma) +
+  geom_sf(aes(fill = fit_cov), color = NA) +
+  scale_fill_distiller(palette = "Greens", direction = 1, name = "Hurtos/km²") +
+  labs(title = paste0("Densidad de hurtos estimada (", modelo_elegido_cov, ")")) +
+  theme_minimal(base_size = 11) +
+  theme(axis.text = element_blank(), axis.ticks = element_blank())
+
+grid.arrange(p_res_cov, p_fit_cov, ncol = 2)
+```
